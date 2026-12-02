@@ -85,7 +85,7 @@ struct PkTransactionPrivate
 	guint			 percentage;
 	guint			 elapsed_time;
 	guint			 speed;
-	guint			 download_size_remaining;
+	guint64			 download_size_remaining;
 	gboolean		 finished;
 	gboolean		 allow_cancel;
 	gboolean		 waiting_for_auth;
