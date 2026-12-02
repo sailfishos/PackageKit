@@ -466,7 +466,9 @@ bool currentJobIsCancelled();
 
 // FIXME: should merge with _dl_progress / _dl_count
 /* Overall progress update helpers */
-void zypp_backend_download_finished(PkBackendJob *job);
+void zypp_backend_download_finished(PkBackendJob *job, const gchar *package_id, gboolean success);
+void zypp_backend_download_started(PkBackendJob *job);
+void zypp_backend_download_progress(PkBackendJob *job, const gchar *package_id, guint percentage);
 void zypp_backend_installation_finished(PkBackendJob *job);
 void zypp_backend_removal_finished(PkBackendJob *job);
 
@@ -660,10 +662,11 @@ struct DownloadProgressReportReceiver : public zypp::callback::ReceiveReport<zyp
 		// Cached packages have no start/progress/finish callbacks.
 		gchar *package_id = zypp_build_package_id_from_resolvable (resolvable->satSolvable ());
 		if (package_id != NULL) {
+			zypp_backend_download_started (_job);
 			pk_backend_job_set_item_progress (_job, package_id, PK_STATUS_ENUM_DOWNLOAD, 100);
-			g_free (package_id);
 		}
-		zypp_backend_download_finished (_job);
+		zypp_backend_download_finished (_job, package_id, TRUE);
+		g_free (package_id);
 	}
 
 	virtual void start (zypp::Resolvable::constPtr resolvable, const zypp::Url &file)
@@ -680,9 +683,10 @@ struct DownloadProgressReportReceiver : public zypp::callback::ReceiveReport<zyp
 
 		MIL << "DownloadProgressReportReceiver::start():" << file.asString ().c_str () << " --" << _package_id << std::endl;
 		if (_package_id != NULL) {
-			pk_backend_job_set_status (_job, PK_STATUS_ENUM_DOWNLOAD); 
+			zypp_backend_download_started (_job);
 			pk_backend_job_package (_job, PK_INFO_ENUM_DOWNLOADING, _package_id, summary);
 			reset_sub_percentage ();
+			zypp_backend_download_progress (_job, _package_id, 0);
 		}
 		g_free(summary);
 	}
@@ -696,6 +700,7 @@ struct DownloadProgressReportReceiver : public zypp::callback::ReceiveReport<zyp
 
 		//MIL << resolvable << " " << value << " " << _package_id << std::endl;
 		update_sub_percentage (value, PK_STATUS_ENUM_DOWNLOAD);
+		zypp_backend_download_progress (_job, _package_id, value);
 		//pk_backend_job_set_speed (_job, static_cast<guint>(dbps_current));
 		return true;
 	}
@@ -704,7 +709,8 @@ struct DownloadProgressReportReceiver : public zypp::callback::ReceiveReport<zyp
 	{
 		MIL << resolvable << " " << error << " " << _package_id << std::endl;
 		update_sub_percentage (100, PK_STATUS_ENUM_DOWNLOAD);
-		zypp_backend_download_finished(_job);
+		zypp_backend_download_finished (_job, _package_id,
+				error == zypp::repo::DownloadResolvableReport::NO_ERROR);
 		// FIXME: uncomment when ExecCounter and _dl_progress are unified
 		//pk_backend_job_set_percentage(_job, (double)++_dl_progress / _dl_count * 100);
 		clear_package_id ();
@@ -871,7 +877,83 @@ struct ExecCounters {
 		, current_removals(0)
 		, total_downloads(0)
 		, current_downloads(0)
+		, download_total_bytes(0)
+		, download_uncached_total_bytes(0)
+		, download_completed_bytes(0)
+		, download_uncached_completed_bytes(0)
+		, current_download_bytes(0)
+		, current_download_percentage(0)
+		, download_sizes_complete(true)
+		, last_logged_downloads(-1)
 	{
+	}
+
+	void setDownloadSize(const string &package_id, guint64 size, bool cached)
+	{
+		if (download_sizes.find(package_id) != download_sizes.end())
+			return;
+		download_sizes[package_id] = size;
+		download_cached[package_id] = cached;
+		download_total_bytes += size;
+		if (size == 0)
+			download_sizes_complete = false;
+		if (!cached)
+			download_uncached_total_bytes += size;
+	}
+
+	void beginDownload(PkBackendJob *job)
+	{
+		if (total_downloads == 0)
+			return;
+		if (current_phase != DOWNLOADING_PACKAGES) {
+			setPhase(DOWNLOADING_PACKAGES);
+			pk_backend_job_set_percentage(job, PK_BACKEND_PERCENTAGE_INVALID);
+			last_percentage = -1;
+			/* Publish the byte total before PackageKit announces StatusDownload. */
+			publishDownloadSizeRemaining(job);
+		}
+	}
+
+	void publishDownloadSizeRemaining(PkBackendJob *job)
+	{
+		if (download_sizes_complete && download_uncached_total_bytes != 0)
+			pk_backend_job_set_download_size_remaining(job, download_uncached_total_bytes);
+	}
+
+	void updateDownload(PkBackendJob *job, const gchar *package_id, guint percentage)
+	{
+		if (total_downloads == 0 || percentage > 100)
+			return;
+		const string id = package_id ? package_id : "";
+		if (completed_downloads.find(id) != completed_downloads.end())
+			return;
+		map<string, guint64>::const_iterator size = download_sizes.find(package_id ? package_id : "");
+		current_download_bytes = size == download_sizes.end() ? 0 : size->second;
+		// A cache entry may have failed validation since the plan was resolved.
+		if (size != download_sizes.end() && download_cached[id]) {
+			download_cached[id] = false;
+			download_uncached_total_bytes += size->second;
+		}
+		current_download_percentage = percentage;
+		update(job);
+	}
+
+	void finishDownload(PkBackendJob *job, const gchar *package_id, bool success)
+	{
+		if (total_downloads == 0)
+			return;
+		const string id = package_id ? package_id : "";
+		if (success && completed_downloads.insert(id).second) {
+			map<string, guint64>::const_iterator size = download_sizes.find(id);
+			if (size != download_sizes.end()) {
+				download_completed_bytes += size->second;
+				if (!download_cached[id])
+					download_uncached_completed_bytes += size->second;
+			}
+		}
+		current_download_bytes = 0;
+		current_download_percentage = 0;
+		update(job);
 	}
 
 	void setPhase(enum ProgressPhase phase)
@@ -901,7 +983,10 @@ struct ExecCounters {
 			case DOWNLOADING_PACKAGES:
 				current = current_downloads;
 				total = total_downloads;
-				LOG << "Download progress update: " << current << " of " << total << std::endl;
+				if (current != last_logged_downloads) {
+					LOG << "Download progress update: " << current << " of " << total << std::endl;
+					last_logged_downloads = current;
+				}
 				break;
 			case INSTALLING_AND_REMOVING_PACKAGES:
 				current = (current_installs + current_removals);
@@ -922,7 +1007,19 @@ struct ExecCounters {
 		}
 
 		int percentage = -1;
-		if (total != 0) {
+		if (current_phase == DOWNLOADING_PACKAGES && download_sizes_complete && download_total_bytes != 0) {
+			guint64 completed = download_completed_bytes;
+			if (current_download_bytes != 0)
+				completed += current_download_bytes * current_download_percentage / 100;
+			percentage = static_cast<int>(100 * completed / download_total_bytes);
+			if (download_uncached_total_bytes != 0) {
+				guint64 consumed = download_uncached_completed_bytes +
+					current_download_bytes * current_download_percentage / 100;
+				guint64 remaining = consumed < download_uncached_total_bytes
+					? download_uncached_total_bytes - consumed : 0;
+				pk_backend_job_set_download_size_remaining(job, remaining);
+			}
+		} else if (total != 0) {
 			percentage = 100 * current / total;
 		}
 
@@ -952,6 +1049,17 @@ struct ExecCounters {
 		current_removals = 0;
 		total_downloads = 0;
 		current_downloads = 0;
+		download_sizes.clear();
+		download_cached.clear();
+		completed_downloads.clear();
+		download_total_bytes = 0;
+		download_uncached_total_bytes = 0;
+		download_completed_bytes = 0;
+		download_uncached_completed_bytes = 0;
+		current_download_bytes = 0;
+		current_download_percentage = 0;
+		download_sizes_complete = true;
+		last_logged_downloads = -1;
 	}
 
 	/**
@@ -972,6 +1080,17 @@ struct ExecCounters {
 	int current_removals;
 	int total_downloads;
 	int current_downloads;
+	map<string, guint64> download_sizes;
+	map<string, bool> download_cached;
+	set<string> completed_downloads;
+	guint64 download_total_bytes;
+	guint64 download_uncached_total_bytes;
+	guint64 download_completed_bytes;
+	guint64 download_uncached_completed_bytes;
+	guint64 current_download_bytes;
+	guint current_download_percentage;
+	bool download_sizes_complete;
+	int last_logged_downloads;
 };
 
 class PkBackendZYppPrivate {
@@ -995,11 +1114,27 @@ bool currentJobIsCancelled()
 	return false;
 }
 
-void zypp_backend_download_finished(PkBackendJob *job)
+void zypp_backend_download_finished(PkBackendJob *job, const gchar *package_id, gboolean success)
 {
 	priv->exec.setPhase(DOWNLOADING_PACKAGES);
 	priv->exec.current_downloads += 1;
-	priv->exec.update(job);
+	if (priv->exec.total_downloads != 0)
+		priv->exec.finishDownload(job, package_id, success);
+	else
+		priv->exec.update(job);
+}
+
+void zypp_backend_download_started(PkBackendJob *job)
+{
+	priv->exec.beginDownload(job);
+	pk_backend_job_set_status(job, PK_STATUS_ENUM_DOWNLOAD);
+	if (priv->exec.total_downloads != 0)
+		priv->exec.update(job);
+}
+
+void zypp_backend_download_progress(PkBackendJob *job, const gchar *package_id, guint percentage)
+{
+	priv->exec.updateDownload(job, package_id, percentage);
 }
 
 void zypp_backend_installation_finished(PkBackendJob *job)
@@ -1041,6 +1176,7 @@ ZyppJob::ZyppJob(PkBackendJob *job)
 	pk_backend_job_set_user_data (job, this);
 	pk_backend_job_set_locked(job, true);
 	priv->currentJob = job;
+	priv->exec.reset();
 	priv->eventDirector.setJob(job);
 }
 
@@ -2208,6 +2344,13 @@ zypp_perform_execution (PkBackendJob *job, ZYpp::Ptr zypp, PerformType type, gbo
 
 				Package::constPtr pkg = asKind<Package>(it->resolvable());
 				if (pkg) {
+					gchar *package_id = zypp_build_package_id_from_resolvable (it->satSolvable ());
+					if (package_id != NULL) {
+						priv->exec.setDownloadSize (package_id, pkg->downloadSize (), pkg->isCached ());
+						g_free (package_id);
+					} else {
+						priv->exec.download_sizes_complete = false;
+					}
 					if (pkg->isCached()) {
 						total_cached_bytes += pkg->downloadSize();
 					} else {
